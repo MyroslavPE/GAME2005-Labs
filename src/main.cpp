@@ -14,6 +14,13 @@ const float PX_PER_UNIT = 60.0f;
 const float ORIGIN_X = 80.0f;   // screen x of world x = 0
 const float ORIGIN_Y = 640.0f;  // screen y of world y = 0
 
+// Right side panel (sliders + numbers)
+const int PANEL_X = 870;
+
+// How long the drawn vectors are
+const float FORCE_SCALE = 0.04f;     // world units per Newton
+const float VELOCITY_SCALE = 0.4f;   // world units per (unit / second)
+
 Vector2 WorldToScreen(Vector2 p)
 {
     return { ORIGIN_X + p.x * PX_PER_UNIT, ORIGIN_Y - p.y * PX_PER_UNIT };
@@ -29,6 +36,11 @@ Vector2 VectorFromAngle(float angleDeg, float length)
 {
     float rad = angleDeg * DEG2RAD;
     return { cosf(rad) * length, sinf(rad) * length };
+}
+
+float Sign(float x)
+{
+    return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
 }
 
 // =====================================================
@@ -79,7 +91,7 @@ public:
         return { -sinf(rad), cosf(rad) };
     }
 
-    // Direction along the surface (perpendicular to the normal)
+    // Direction along the surface (perpendicular to the normal), points "uphill" for angle > 0
     Vector2 GetTangent() const
     {
         float rad = angleDeg * DEG2RAD;
@@ -97,33 +109,42 @@ public:
     Vector2 velocity = { 0.0f, 0.0f };   // units per second
     float drag = 0.0f;                   // stored, not used yet (no air resistance)
     float mass = 1.0f;                   // kg
+    float kFriction = 0.0f;              // coefficient of kinetic friction against the ground (mu)
 
     std::shared_ptr<PhysicsShape> shape; // shape + dimensions for collision
 
     bool active = true;                  // false = left the world, stops updating
-    bool isFixed = false;                // true = static, never moved by gravity or collisions
-    bool isHeld = false;                 // true while the mouse is dragging it
+    bool isFixed = false;                // true = static, never moved by forces or collisions
     bool isOverlapping = false;          // set by the collision system every frame
 
-    Color color = DARKBLUE;              // original color
+    Color color = DARKBLUE;
+    const char* name = "";
+    float startAlongGround = 0.0f;       // where it starts, measured along the ground from its point
     std::vector<Vector2> trail;          // recent positions, only for drawing
+
+    // ---- Forces of this frame (Newtons). Saved so they can be drawn and printed. ----
+    Vector2 forceGravity  = { 0.0f, 0.0f };   // m * g
+    Vector2 forceNormal   = { 0.0f, 0.0f };   // ground pushing back, along the ground normal
+    Vector2 forceFriction = { 0.0f, 0.0f };   // along the ground, against the motion
+    Vector2 forceNet      = { 0.0f, 0.0f };   // sum of the three
+    Vector2 acceleration  = { 0.0f, 0.0f };   // forceNet / mass
+
+    // ---- Ground contact info of this frame ----
+    bool onGround = false;
+    Vector2 groundTangent = { 1.0f, 0.0f };
+    float inPlaneForce = 0.0f;           // gravity + normal, measured along the ground (signed)
+    float maxFriction = 0.0f;            // mu * |N|
 
     PhysicsBody(Vector2 startPos, Vector2 startVel, std::shared_ptr<PhysicsShape> s, Color c)
         : position(startPos), velocity(startVel), shape(s), color(c)
     {
     }
 
-    // 0 = cannot be pushed (fixed or held by the mouse)
+    // 0 = cannot be pushed (fixed)
     float GetInverseMass() const
     {
-        if (isFixed || isHeld || mass <= 0.0f) return 0.0f;
+        if (isFixed || mass <= 0.0f) return 0.0f;
         return 1.0f / mass;
-    }
-
-    // Color to draw with: RED while overlapping, original color otherwise
-    Color GetDrawColor() const
-    {
-        return isOverlapping ? RED : color;
     }
 
     bool IsSphere() const    { return shape && shape->GetType() == ShapeType::Sphere; }
@@ -207,7 +228,8 @@ public:
     // Collision response (separation):
     // move the bodies apart along the normal until they just touch.
     // The push is shared by inverse mass: a fixed body (inverse mass 0) never moves.
-    static void Separate(PhysicsBody& a, PhysicsBody& b, const Contact& c, bool removeApproachVelocity)
+    // Then cancel the part of the velocity that drives INTO the other body.
+    static void Separate(PhysicsBody& a, PhysicsBody& b, const Contact& c)
     {
         float invA = a.GetInverseMass();
         float invB = b.GetInverseMass();
@@ -217,11 +239,6 @@ public:
         a.position -= c.normal * (c.penetration * invA / invSum);
         b.position += c.normal * (c.penetration * invB / invSum);
 
-        if (!removeApproachVelocity) return;
-
-        // Optional: cancel the part of the velocity that drives INTO the other body.
-        // Without it, gravity keeps growing the velocity while the body rests,
-        // and fast bodies start tunneling through each other.
         if (invA > 0.0f)
         {
             float into = Vector2DotProduct(a.velocity, c.normal);       // A moving towards B?
@@ -236,8 +253,8 @@ public:
 };
 
 // =====================================================
-// PhysicsSimulation: owns the bodies, moves them,
-// then detects and resolves collisions
+// PhysicsSimulation: owns the bodies.
+// Each frame: forces -> move -> collisions
 // =====================================================
 class PhysicsSimulation
 {
@@ -245,57 +262,131 @@ public:
     float deltaTime = 0.0f;                 // seconds, duration of the last frame
     float time = 0.0f;                      // seconds since the simulation started
     Vector2 gravity = { 0.0f, -9.81f };     // units per second^2 (direction + magnitude)
+    bool paused = false;
 
-    bool collisionResponse = true;          // false = Lab 4 behaviour (overlap only)
-    bool removeApproachVelocity = true;     // see CollisionSystem::Separate
-    int solverIterations = 6;               // resolve passes per frame (helps piles of spheres)
+    int solverIterations = 6;               // resolve passes per frame
 
     std::vector<PhysicsBody> bodies;
-    int contactCount = 0;                   // touching pairs found this frame (before separating)
-    int overlapCount = 0;                   // pairs still overlapping at the end of the frame
+
+    // Closer than radius + this = touching the ground (so a resting sphere counts as "on the ground")
+    const float CONTACT_SLOP = 0.02f;
+    // Slower than this along the ground = not sliding
+    const float STOP_SPEED = 0.01f;
 
     void AddBody(const PhysicsBody& body)
     {
         bodies.push_back(body);
     }
 
-    // Removes only the moving (non-fixed) spheres
-    void ClearDynamic()
-    {
-        std::vector<PhysicsBody> kept;
-        for (const PhysicsBody& b : bodies)
-            if (b.isFixed) kept.push_back(b);
-        bodies = kept;
-    }
-
-    // One step forward in time. Same rules apply to every body.
     void Update(float dt)
     {
         deltaTime = dt;
-        time += dt;
 
+        // Forces are computed even when paused, so the vectors update while the ground is tilted
+        ComputeForces();
+
+        if (paused) return;
+
+        time += dt;
         MoveBodies();
         HandleCollisions();
         RecordTrails();
     }
 
 private:
+    // ---------------------------------------------------------
+    // Free body diagram of every sphere: gravity, normal, friction
+    // ---------------------------------------------------------
+    void ComputeForces()
+    {
+        for (PhysicsBody& b : bodies)
+        {
+            if (!b.IsSphere() || !b.active || b.isFixed) continue;
+
+            float radius = b.AsSphere()->radius;
+
+            // 1. Gravity is a force now: F = m * g
+            b.forceGravity  = gravity * b.mass;
+            b.forceNormal   = { 0.0f, 0.0f };
+            b.forceFriction = { 0.0f, 0.0f };
+            b.onGround = false;
+            b.inPlaneForce = 0.0f;
+            b.maxFriction = 0.0f;
+
+            for (const PhysicsBody& ground : bodies)
+            {
+                if (!ground.IsHalfspace()) continue;
+
+                Vector2 n = ground.AsHalfspace()->GetNormal();
+                Vector2 t = ground.AsHalfspace()->GetTangent();
+
+                // Is the sphere touching this halfspace?
+                float distance = Vector2DotProduct(b.position - ground.position, n);
+                if (distance > radius + CONTACT_SLOP) continue;
+
+                // 2. Normal force: the ground pushes back exactly as hard as gravity pushes into it.
+                //    Into the ground = against the normal, so take minus the dot product.
+                float pushIntoGround = -Vector2DotProduct(b.forceGravity, n);
+                if (pushIntoGround <= 0.0f) continue;   // gravity pulls it away from this surface
+
+                Vector2 normalForce = n * pushIntoGround;
+
+                // 3. What is left of gravity + normal along the ground (signed, + = along t)
+                float inPlane = Vector2DotProduct(b.forceGravity + normalForce, t);
+
+                // 4. Friction magnitude: F = mu * N
+                float maxFriction = b.kFriction * pushIntoGround;
+
+                // 5. Friction direction: opposite to the motion along the ground
+                float speedAlong = Vector2DotProduct(b.velocity, t);
+                float friction;   // signed, along t
+                if (fabsf(speedAlong) > STOP_SPEED)
+                    friction = -Sign(speedAlong) * maxFriction;   // sliding: oppose the motion
+                else if (fabsf(inPlane) <= maxFriction)
+                    friction = -inPlane;                           // resting: friction cancels the push, stays still
+                else
+                    friction = -Sign(inPlane) * maxFriction;       // starting to slide: oppose the push
+
+                b.forceNormal   += normalForce;
+                b.forceFriction += t * friction;
+
+                b.onGround = true;
+                b.groundTangent = t;
+                b.inPlaneForce = inPlane;
+                b.maxFriction = maxFriction;
+            }
+
+            // 6. Net force -> acceleration (Newton's 2nd law: a = F / m)
+            b.forceNet = b.forceGravity + b.forceNormal + b.forceFriction;
+            b.acceleration = b.forceNet * (1.0f / b.mass);
+        }
+    }
+
     void MoveBodies()
     {
         for (PhysicsBody& b : bodies)
         {
-            if (!b.active || b.isFixed || b.isHeld) continue;
+            if (!b.IsSphere() || !b.active || b.isFixed) continue;
 
-            // Kinematics (semi-implicit Euler):
-            b.velocity += gravity * deltaTime;      // v = v + g * dt
-            b.position += b.velocity * deltaTime;   // p = p + v * dt
+            Vector2 t = b.groundTangent;
+            float speedBefore = Vector2DotProduct(b.velocity, t);
 
-            // Far outside the world -> stop updating it
-            if (b.position.x < -10.0f || b.position.x > 35.0f ||
-                b.position.y < -20.0f || b.position.y > 40.0f)
+            // Semi-implicit Euler: velocity from the net force, then position from velocity
+            b.velocity += b.acceleration * deltaTime;   // v = v + a * dt
+
+            if (b.onGround)
             {
-                b.active = false;
+                // Friction can slow a sphere down to 0, but never push it backwards.
+                // If friction is strong enough to hold it and it just stopped (or almost stopped),
+                // remove the leftover speed along the ground.
+                float speedAfter = Vector2DotProduct(b.velocity, t);
+                bool frictionCanHold = fabsf(b.inPlaneForce) <= b.maxFriction;
+                bool stopped = fabsf(speedBefore) <= STOP_SPEED || speedBefore * speedAfter < 0.0f;
+                if (frictionCanHold && stopped)
+                    b.velocity -= t * speedAfter;
             }
+
+            b.position += b.velocity * deltaTime;      // p = p + v * dt
         }
     }
 
@@ -304,12 +395,7 @@ private:
         for (PhysicsBody& b : bodies)
             b.isOverlapping = false;
 
-        overlapCount = 0;
-        contactCount = 0;
-
-        int passes = collisionResponse ? solverIterations : 1;
-
-        for (int pass = 0; pass < passes; pass++)
+        for (int pass = 0; pass < solverIterations; pass++)
         {
             // Check every pair once (i < j)
             for (size_t i = 0; i < bodies.size(); i++)
@@ -323,20 +409,13 @@ private:
                     Contact c = CollisionSystem::Check(a, b);
                     if (!c.hit) continue;
 
-                    if (pass == 0) contactCount++;
-
-                    // Colors come from the LAST pass:
-                    // response OFF -> every overlap is red (Lab 4)
-                    // response ON  -> red only if the overlap is still there after separating
-                    if (pass == passes - 1 && c.penetration > (collisionResponse ? 0.02f : 0.0f))
+                    if (pass == solverIterations - 1 && c.penetration > 0.02f)
                     {
                         a.isOverlapping = true;
                         b.isOverlapping = true;
-                        overlapCount++;
                     }
 
-                    if (collisionResponse)
-                        CollisionSystem::Separate(a, b, c, removeApproachVelocity);
+                    CollisionSystem::Separate(a, b, c);
                 }
             }
         }
@@ -344,7 +423,7 @@ private:
 
     void RecordTrails()
     {
-        const size_t maxTrail = 60;
+        const size_t maxTrail = 40;
         for (PhysicsBody& b : bodies)
         {
             if (!b.IsSphere() || b.isFixed || !b.active) continue;
@@ -354,53 +433,118 @@ private:
     }
 };
 
-// ---------------- Scene setup ----------------
-const Color sphereColors[] = { DARKBLUE, ORANGE, DARKGREEN, PURPLE, BROWN, SKYBLUE, GOLD, LIME, VIOLET, DARKGRAY };
-const int sphereColorCount = sizeof(sphereColors) / sizeof(sphereColors[0]);
+// =====================================================
+// Scene: one halfspace ground + 4 spheres
+// =====================================================
+const int GROUND_INDEX = 0;
+const float SPHERE_RADIUS = 0.5f;
+const Vector2 GROUND_POINT = { 1.0f, 0.8f };   // the ground rotates around this point
 
-void AddHalfspace(PhysicsSimulation& sim, Vector2 point, float angleDeg, Color c)
+// Values from the lab table
+struct SphereSetup
 {
-    PhysicsBody body(point, { 0.0f, 0.0f }, std::make_shared<Halfspace>(angleDeg), c);
-    body.isFixed = true;
-    sim.AddBody(body);
+    const char* name;
+    Color color;
+    float mass;        // kg
+    float kFriction;   // mu
+    float startAlong;  // start position, measured along the ground
+};
+
+const SphereSetup sphereTable[4] =
+{
+    { "Red",    RED,   2.0f, 0.1f, 2.5f },
+    { "Green",  GREEN, 2.0f, 0.8f, 6.0f },
+    { "Blue",   BLUE,  8.0f, 0.1f, 4.0f },
+    { "Yellow", GOLD,  8.0f, 0.8f, 7.5f },
+};
+
+// Center of a sphere resting on the ground at distance "along" from the ground point
+Vector2 PointOnGround(const PhysicsBody& ground, float along, float radius)
+{
+    const Halfspace* h = ground.AsHalfspace();
+    return ground.position + h->GetTangent() * along + h->GetNormal() * radius;
 }
 
-void AddFixedSphere(PhysicsSimulation& sim, Vector2 pos, float radius, Color c)
+// Put every sphere back at its start spot, resting on the ground
+void ResetSpheres(PhysicsSimulation& sim)
 {
-    PhysicsBody body(pos, { 0.0f, 0.0f }, std::make_shared<Sphere>(radius), c);
-    body.isFixed = true;
-    sim.AddBody(body);
+    const PhysicsBody& ground = sim.bodies[GROUND_INDEX];
+    for (PhysicsBody& b : sim.bodies)
+    {
+        if (!b.IsSphere()) continue;
+        b.position = PointOnGround(ground, b.startAlongGround, b.AsSphere()->radius);
+        b.velocity = { 0.0f, 0.0f };
+        b.active = true;
+        b.trail.clear();
+    }
+    sim.time = 0.0f;
 }
 
-void AddDynamicSphere(PhysicsSimulation& sim, Vector2 pos, Vector2 vel, float radius, Color c)
-{
-    sim.AddBody(PhysicsBody(pos, vel, std::make_shared<Sphere>(radius), c));
-}
-
-// A "valley" of static halfspaces at different angles + two fixed spheres
-void BuildScene(PhysicsSimulation& sim)
+void BuildScene(PhysicsSimulation& sim, float groundAngle)
 {
     sim.bodies.clear();
 
-    AddHalfspace(sim, { 9.5f, 0.0f },   0.0f, DARKGRAY);    // flat floor
-    AddHalfspace(sim, { 8.0f, 0.0f }, -25.0f, DARKBROWN);   // left slope (rises to the left)
-    AddHalfspace(sim, { 11.0f, 0.0f }, 40.0f, DARKBLUE);    // right slope (rises to the right)
+    PhysicsBody ground(GROUND_POINT, { 0.0f, 0.0f }, std::make_shared<Halfspace>(groundAngle), DARKGRAY);
+    ground.isFixed = true;
+    sim.AddBody(ground);   // index 0 = GROUND_INDEX
 
-    AddFixedSphere(sim, { 6.5f, 6.0f }, 0.7f, DARKGREEN);
-    AddFixedSphere(sim, { 13.0f, 5.5f }, 0.9f, PURPLE);
+    for (const SphereSetup& s : sphereTable)
+    {
+        PhysicsBody body({ 0.0f, 0.0f }, { 0.0f, 0.0f }, std::make_shared<Sphere>(SPHERE_RADIUS), s.color);
+        body.name = s.name;
+        body.mass = s.mass;
+        body.kFriction = s.kFriction;
+        body.startAlongGround = s.startAlong;
+        sim.AddBody(body);
+    }
+
+    ResetSpheres(sim);
 }
 
-// B: several spheres fall from the top
-void DropSpheres(PhysicsSimulation& sim, int count, int& colorIndex)
+// Set masses and coefficients back to the lab table
+void ApplyTableValues(PhysicsSimulation& sim)
 {
-    for (int i = 0; i < count; i++)
+    int k = 0;
+    for (PhysicsBody& b : sim.bodies)
     {
-        Vector2 pos = { GetRandomValue(400, 1500) / 100.0f, GetRandomValue(800, 1000) / 100.0f };
-        float radius = GetRandomValue(30, 60) / 100.0f;
-        AddDynamicSphere(sim, pos, { 0.0f, 0.0f }, radius, sphereColors[colorIndex % sphereColorCount]);
-        colorIndex++;
+        if (!b.IsSphere()) continue;
+        b.mass = sphereTable[k].mass;
+        b.kFriction = sphereTable[k].kFriction;
+        k++;
     }
 }
+
+// Tilt the ground. Spheres that sit on it are carried along, so they stay on the surface
+// (same distance along the ground, same speed along the ground).
+void TiltGround(PhysicsSimulation& sim, float newAngle)
+{
+    PhysicsBody& ground = sim.bodies[GROUND_INDEX];
+    Halfspace* h = ground.AsHalfspace();
+
+    Vector2 oldT = h->GetTangent();
+    std::vector<float> along(sim.bodies.size(), 0.0f);
+    std::vector<float> speedAlong(sim.bodies.size(), 0.0f);
+    for (size_t i = 0; i < sim.bodies.size(); i++)
+    {
+        along[i] = Vector2DotProduct(sim.bodies[i].position - ground.position, oldT);
+        speedAlong[i] = Vector2DotProduct(sim.bodies[i].velocity, oldT);
+    }
+
+    h->angleDeg = newAngle;
+    Vector2 newT = h->GetTangent();
+
+    for (size_t i = 0; i < sim.bodies.size(); i++)
+    {
+        PhysicsBody& b = sim.bodies[i];
+        if (!b.IsSphere() || !b.onGround) continue;
+        b.position = PointOnGround(ground, along[i], b.AsSphere()->radius);
+        b.velocity = newT * speedAlong[i];
+    }
+}
+
+// =====================================================
+// Drawing helpers
+// =====================================================
 
 // raylib only fills triangles with one winding order (back-face culling),
 // so draw both orders - exactly one of them is visible.
@@ -422,280 +566,235 @@ void DrawHalfspace(const PhysicsBody& b)
     Vector2 p2 = WorldToScreen(b.position + t * L);
     Vector2 p3 = WorldToScreen(b.position + t * L - n * L);
     Vector2 p4 = WorldToScreen(b.position - t * L - n * L);
-    Color fill = Fade(b.GetDrawColor(), 0.12f);
+    Color fill = Fade(b.color, 0.15f);
     DrawTriangleAnyOrder(p1, p2, p3, fill);
     DrawTriangleAnyOrder(p1, p3, p4, fill);
 
     // The plane itself (a line in 2D)
-    DrawLineEx(p1, p2, 3.0f, b.GetDrawColor());
+    DrawLineEx(p1, p2, 3.0f, b.color);
+    DrawCircleV(WorldToScreen(b.position), 5.0f, b.color);
 }
 
-// Handle point + normal arrow (drawn last, so spheres never hide it)
-void DrawHalfspaceHandle(const PhysicsBody& b, bool highlighted)
+// A vector as an arrow: black outline + colored line + arrow head
+void DrawVectorArrow(Vector2 startWorld, Vector2 vectorWorld, Color c)
 {
-    const Halfspace* h = b.AsHalfspace();
-    Vector2 n = h->GetNormal();
-    Vector2 handle = WorldToScreen(b.position);
-    DrawLineEx(handle, WorldToScreen(b.position + n * 0.8f), 2.0f, b.GetDrawColor());
-    DrawCircleV(handle, 7.0f, highlighted ? YELLOW : b.GetDrawColor());
-    DrawCircleLinesV(handle, 7.0f, BLACK);
-    if (highlighted)
-        DrawText(TextFormat("angle %.0f deg", h->angleDeg), (int)handle.x - 40, (int)handle.y + 12, 16, BLACK);
+    if (Vector2Length(vectorWorld) < 0.03f) return;   // too small to see
+
+    Vector2 a = WorldToScreen(startWorld);
+    Vector2 b = WorldToScreen(startWorld + vectorWorld);
+    Vector2 dir = Vector2Normalize(b - a);
+    Vector2 side = { -dir.y, dir.x };
+
+    float head = fminf(12.0f, Vector2Distance(a, b) * 0.5f);
+    Vector2 lineEnd = b - dir * head;
+
+    DrawLineEx(a, lineEnd, 6.0f, BLACK);
+    DrawLineEx(a, lineEnd, 4.0f, c);
+    DrawTriangleAnyOrder(b, lineEnd + side * (head * 0.6f), lineEnd - side * (head * 0.6f), c);
 }
 
+// Simple slider: drag with the mouse. Returns true while it is being changed.
+bool Slider(int id, int& activeId, Rectangle r, float& value, float minV, float maxV)
+{
+    Vector2 mouse = GetMousePosition();
+    Rectangle hitBox = { r.x - 8, r.y - 8, r.width + 16, r.height + 16 };
+
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hitBox))
+        activeId = id;
+    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && activeId == id)
+        activeId = -1;
+
+    bool changing = false;
+    if (activeId == id)
+    {
+        float k = Clamp((mouse.x - r.x) / r.width, 0.0f, 1.0f);
+        value = minV + k * (maxV - minV);
+        changing = true;
+    }
+
+    float k = (value - minV) / (maxV - minV);
+    DrawRectangleRec(r, LIGHTGRAY);
+    DrawRectangle((int)r.x, (int)r.y, (int)(r.width * k), (int)r.height, GRAY);
+    DrawCircle((int)(r.x + r.width * k), (int)(r.y + r.height / 2), 8.0f, (activeId == id) ? ORANGE : DARKGRAY);
+    return changing;
+}
+
+bool Button(Rectangle r, const char* text)
+{
+    bool hover = CheckCollisionPointRec(GetMousePosition(), r);
+    DrawRectangleRec(r, hover ? LIGHTGRAY : Fade(LIGHTGRAY, 0.5f));
+    DrawRectangleLinesEx(r, 1.0f, DARKGRAY);
+    int w = MeasureText(text, 18);
+    DrawText(text, (int)(r.x + (r.width - w) / 2), (int)(r.y + (r.height - 18) / 2), 18, BLACK);
+    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+// =====================================================
 int main()
 {
-    InitWindow(SCREEN_W, SCREEN_H, "GAME2005 Lab 5 - Collision Response - Myroslav Pochynok");
+    InitWindow(SCREEN_W, SCREEN_H, "GAME2005 Lab 6 - Kinetic Friction - Myroslav Pochynok");
     SetTargetFPS(60);
 
+    float groundAngle = 20.0f;        // degrees
+    float gravityMagnitude = 9.81f;   // units per second^2, always straight down
+
     PhysicsSimulation sim;
-    BuildScene(sim);
+    BuildScene(sim, groundAngle);
 
-    // Launch settings
-    Vector2 launchPosition = { 1.0f, 5.0f };  // units
-    float launchAngle = 30.0f;                // degrees
-    float launchSpeed = 8.0f;                 // units per second
-    float launchRadius = 0.35f;               // units
-
-    // Gravity settings (turned into sim.gravity every frame)
-    float gravityMagnitude = 9.81f;           // units per second^2
-    float gravityAngle = -90.0f;              // degrees, -90 = straight down
-
-    int colorIndex = 0;
-    int heldIndex = -1;                       // body held by the mouse
+    int activeSlider = -1;            // which slider the mouse is dragging
 
     while (!WindowShouldClose())
     {
         // Cap dt so a lag spike (e.g. dragging the window) can't make bodies jump through things
         float dt = fminf(GetFrameTime(), 1.0f / 30.0f);
-        Vector2 mouseWorld = ScreenToWorld(GetMousePosition());
 
-        // ================= INPUT =================
-        // Launch speed / angle / position / radius
-        if (IsKeyDown(KEY_UP))    launchSpeed += 5.0f * dt;
-        if (IsKeyDown(KEY_DOWN))  launchSpeed -= 5.0f * dt;
-        if (IsKeyDown(KEY_LEFT))  launchAngle += 30.0f * dt;
-        if (IsKeyDown(KEY_RIGHT)) launchAngle -= 30.0f * dt;
-        if (IsKeyDown(KEY_J)) launchPosition.x -= 3.0f * dt;
-        if (IsKeyDown(KEY_L)) launchPosition.x += 3.0f * dt;
-        if (IsKeyDown(KEY_I)) launchPosition.y += 3.0f * dt;
-        if (IsKeyDown(KEY_K)) launchPosition.y -= 3.0f * dt;
-        if (IsKeyDown(KEY_Q)) launchRadius -= 0.5f * dt;
-        if (IsKeyDown(KEY_E)) launchRadius += 0.5f * dt;
+        // ================= KEYBOARD =================
+        float newAngle = groundAngle;
+        if (IsKeyPressed(KEY_UP))   newAngle += 1.0f;
+        if (IsKeyPressed(KEY_DOWN)) newAngle -= 1.0f;
+        if (IsKeyPressed(KEY_P))    sim.paused = !sim.paused;
+        if (IsKeyPressed(KEY_R))    ResetSpheres(sim);
+        if (IsKeyPressed(KEY_T))    ApplyTableValues(sim);
 
-        // Gravity magnitude / direction
-        if (IsKeyDown(KEY_W)) gravityMagnitude += 5.0f * dt;
-        if (IsKeyDown(KEY_S)) gravityMagnitude -= 5.0f * dt;
-        if (IsKeyDown(KEY_A)) gravityAngle -= 45.0f * dt;
-        if (IsKeyDown(KEY_D)) gravityAngle += 45.0f * dt;
-        if (IsKeyPressed(KEY_G)) { gravityMagnitude = 9.81f; gravityAngle = -90.0f; }
-
-        launchSpeed = Clamp(launchSpeed, 1.0f, 20.0f);
-        launchAngle = Clamp(launchAngle, -90.0f, 180.0f);
-        launchPosition.x = Clamp(launchPosition.x, 0.0f, 19.0f);
-        launchPosition.y = Clamp(launchPosition.y, 0.0f, 9.5f);
-        launchRadius = Clamp(launchRadius, 0.1f, 1.5f);
-        gravityMagnitude = Clamp(gravityMagnitude, 0.0f, 30.0f);
-
-        sim.gravity = VectorFromAngle(gravityAngle, gravityMagnitude);
-
-        // Toggles
-        if (IsKeyPressed(KEY_T)) sim.collisionResponse = !sim.collisionResponse;
-        if (IsKeyPressed(KEY_V)) sim.removeApproachVelocity = !sim.removeApproachVelocity;
-
-        // SPACE: launch one sphere, B: drop several spheres
-        if (IsKeyPressed(KEY_SPACE))
-        {
-            AddDynamicSphere(sim, launchPosition, VectorFromAngle(launchAngle, launchSpeed),
-                launchRadius, sphereColors[colorIndex % sphereColorCount]);
-            colorIndex++;
-        }
-        if (IsKeyPressed(KEY_B)) DropSpheres(sim, 6, colorIndex);
-
-        // C: clear moving spheres, R: reset the whole scene
-        if (IsKeyPressed(KEY_C)) { sim.ClearDynamic(); heldIndex = -1; }
-        if (IsKeyPressed(KEY_R)) { BuildScene(sim); heldIndex = -1; colorIndex = 0; }
-
-        // Mouse: what is under the cursor? (halfspace handles first, then spheres)
-        int hoveredIndex = -1;
-        for (int i = (int)sim.bodies.size() - 1; i >= 0 && hoveredIndex == -1; i--)
-        {
-            const PhysicsBody& b = sim.bodies[i];
-            if (b.IsHalfspace() && Vector2Distance(mouseWorld, b.position) < 0.25f)
-                hoveredIndex = i;
-        }
-        for (int i = (int)sim.bodies.size() - 1; i >= 0 && hoveredIndex == -1; i--)
-        {
-            const PhysicsBody& b = sim.bodies[i];
-            if (b.IsSphere() && Vector2Distance(mouseWorld, b.position) < b.AsSphere()->radius)
-                hoveredIndex = i;
-        }
-
-        // LEFT MOUSE: drag a body. While held it acts like a fixed body and pushes others.
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && hoveredIndex != -1)
-        {
-            heldIndex = hoveredIndex;
-            sim.bodies[heldIndex].isHeld = true;
-            sim.bodies[heldIndex].velocity = { 0.0f, 0.0f };
-            sim.bodies[heldIndex].active = true;
-        }
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && heldIndex != -1)
-        {
-            sim.bodies[heldIndex].isHeld = false;
-            sim.bodies[heldIndex].velocity = { 0.0f, 0.0f };
-            heldIndex = -1;
-        }
-        if (heldIndex != -1)
-            sim.bodies[heldIndex].position = mouseWorld;
-
-        // F: fix / unfix the sphere under the cursor
-        if (IsKeyPressed(KEY_F) && hoveredIndex != -1 && sim.bodies[hoveredIndex].IsSphere())
-        {
-            PhysicsBody& b = sim.bodies[hoveredIndex];
-            b.isFixed = !b.isFixed;
-            b.velocity = { 0.0f, 0.0f };
-            b.trail.clear();
-        }
-
-        // MOUSE WHEEL: sphere -> radius, halfspace -> angle
-        int wheelIndex = (heldIndex != -1) ? heldIndex : hoveredIndex;
-        float wheel = GetMouseWheelMove();
-        if (wheel != 0.0f && wheelIndex != -1)
-        {
-            PhysicsBody& b = sim.bodies[wheelIndex];
-            if (b.IsSphere())
-                b.AsSphere()->radius = Clamp(b.AsSphere()->radius + wheel * 0.1f, 0.1f, 3.0f);
-            else if (b.IsHalfspace())
-                b.AsHalfspace()->angleDeg = Clamp(b.AsHalfspace()->angleDeg + wheel * 5.0f, -80.0f, 80.0f);
-        }
-
-        // ================= UPDATE =================
-        sim.Update(dt);   // move -> detect -> separate
-
-        // ================= DRAW =================
         BeginDrawing();
         ClearBackground(RAYWHITE);
 
-        // Grid (1 world unit per cell)
-        for (int i = 0; i <= 20; i++)
+        // ================= PANEL (sliders) =================
+        // Sliders are drawn and read in the same place, so this part comes before the update.
+        DrawRectangle(PANEL_X, 0, SCREEN_W - PANEL_X, SCREEN_H, Fade(LIGHTGRAY, 0.3f));
+        DrawLine(PANEL_X, 0, PANEL_X, SCREEN_H, GRAY);
+
+        int x = PANEL_X + 15;
+        DrawText("Lab 6 - Kinetic Friction", x, 10, 24, DARKGRAY);
+
+        DrawText(TextFormat("Ground angle: %.0f deg   (UP/DOWN = 1 deg)", newAngle), x, 44, 18, BLACK);
+        Slider(0, activeSlider, { (float)x, 68, 370, 10 }, newAngle, 0.0f, 60.0f);
+
+        DrawText(TextFormat("Gravity: %.2f u/s^2 (down)", gravityMagnitude), x, 90, 18, BLACK);
+        Slider(1, activeSlider, { (float)x, 114, 370, 10 }, gravityMagnitude, 0.0f, 20.0f);
+
+        // Angle slider gives a float, keep whole degrees so it is easy to read
+        newAngle = Clamp(roundf(newAngle), 0.0f, 60.0f);
+        if (newAngle != groundAngle)
         {
-            Vector2 top = WorldToScreen({ (float)i, 10.0f });
+            groundAngle = newAngle;
+            TiltGround(sim, groundAngle);
+        }
+        sim.gravity = { 0.0f, -gravityMagnitude };
+
+        // One row per sphere: mass slider + mu slider
+        int row = 0;
+        for (PhysicsBody& b : sim.bodies)
+        {
+            if (!b.IsSphere()) continue;
+            int y = 140 + row * 48;
+
+            DrawCircle(x + 10, y + 18, 10.0f, b.color);
+            DrawText(b.name, x + 26, y + 9, 18, BLACK);
+
+            DrawText(TextFormat("mass %.1f kg", b.mass), x + 100, y, 16, BLACK);
+            Slider(10 + row, activeSlider, { (float)x + 100, (float)y + 24, 120, 8 }, b.mass, 0.5f, 20.0f);
+
+            DrawText(TextFormat("mu %.2f", b.kFriction), x + 250, y, 16, BLACK);
+            Slider(20 + row, activeSlider, { (float)x + 250, (float)y + 24, 120, 8 }, b.kFriction, 0.0f, 1.5f);
+
+            b.mass = roundf(b.mass * 2.0f) / 2.0f;              // steps of 0.5 kg
+            b.kFriction = roundf(b.kFriction * 100.0f) / 100.0f; // steps of 0.01
+            row++;
+        }
+
+        if (Button({ (float)x, 338, 115, 30 }, "Reset (R)"))  ResetSpheres(sim);
+        if (Button({ (float)x + 125, 338, 115, 30 }, sim.paused ? "Play (P)" : "Pause (P)")) sim.paused = !sim.paused;
+        if (Button({ (float)x + 250, 338, 120, 30 }, "Table (T)"))  ApplyTableValues(sim);
+
+        // ================= UPDATE =================
+        sim.Update(dt);   // forces -> move -> collisions
+
+        // A sphere that slides off the screen goes back to its start spot
+        for (PhysicsBody& b : sim.bodies)
+        {
+            if (!b.IsSphere()) continue;
+            if (b.position.x < -2.0f || b.position.y < -2.0f || b.position.x > 14.0f || b.position.y > 13.0f)
+            {
+                b.position = PointOnGround(sim.bodies[GROUND_INDEX], b.startAlongGround, b.AsSphere()->radius);
+                b.velocity = { 0.0f, 0.0f };
+                b.trail.clear();
+            }
+        }
+
+        // ================= DRAW WORLD =================
+        BeginScissorMode(0, 0, PANEL_X, SCREEN_H);   // keep the world out of the panel
+
+        // Grid (1 world unit per cell)
+        for (int i = 0; i <= 13; i++)
+        {
+            Vector2 top = WorldToScreen({ (float)i, 10.5f });
             Vector2 bottom = WorldToScreen({ (float)i, 0.0f });
             DrawLineV(top, bottom, Fade(LIGHTGRAY, 0.6f));
             DrawText(TextFormat("%d", i), (int)bottom.x - 4, (int)ORIGIN_Y + 8, 16, GRAY);
         }
         for (int j = 1; j <= 10; j++)
-        {
-            Vector2 left = WorldToScreen({ 0.0f, (float)j });
-            Vector2 right = WorldToScreen({ 20.0f, (float)j });
-            DrawLineV(left, right, Fade(LIGHTGRAY, 0.6f));
-        }
+            DrawLineV(WorldToScreen({ 0.0f, (float)j }), WorldToScreen({ 13.0f, (float)j }), Fade(LIGHTGRAY, 0.6f));
 
-        // Halfspaces
-        for (int i = 0; i < (int)sim.bodies.size(); i++)
-            if (sim.bodies[i].IsHalfspace())
-                DrawHalfspace(sim.bodies[i]);
-
-        // Green curve: predicted path with p = p0 + v0*t + 1/2*g*t^2 (ignores collisions)
-        {
-            Vector2 v0 = VectorFromAngle(launchAngle, launchSpeed);
-            Vector2 prev = WorldToScreen(launchPosition);
-            for (float t = 0.02f; t < 4.0f; t += 0.02f)
-            {
-                Vector2 p = launchPosition + v0 * t + sim.gravity * (0.5f * t * t);
-                if (p.y < -1.0f || p.x < -2.0f || p.x > 22.0f || p.y > 12.0f) break;
-
-                Vector2 cur = WorldToScreen(p);
-                DrawLineEx(prev, cur, 2.0f, Fade(GREEN, 0.5f));
-                prev = cur;
-            }
-        }
+        DrawHalfspace(sim.bodies[GROUND_INDEX]);
 
         // Trails
         for (const PhysicsBody& b : sim.bodies)
             for (const Vector2& p : b.trail)
-                DrawCircleV(WorldToScreen(p), 2.0f, Fade(b.color, 0.35f));
+                DrawCircleV(WorldToScreen(p), 2.0f, Fade(b.color, 0.4f));
 
-        // Spheres: RED when overlapping, original color when not
-        for (int i = 0; i < (int)sim.bodies.size(); i++)
+        // Spheres
+        for (const PhysicsBody& b : sim.bodies)
         {
-            const PhysicsBody& b = sim.bodies[i];
             if (!b.IsSphere()) continue;
-
             Vector2 center = WorldToScreen(b.position);
             float radiusPx = b.AsSphere()->radius * PX_PER_UNIT;
-
-            DrawCircleV(center, radiusPx, Fade(b.GetDrawColor(), 0.75f));
+            DrawCircleV(center, radiusPx, Fade(b.color, 0.6f));
             DrawCircleLinesV(center, radiusPx, BLACK);
-
-            if (b.isFixed)
-            {
-                // Fixed spheres get a thick ring + "F"
-                DrawRing(center, radiusPx - 3.0f, radiusPx, 0.0f, 360.0f, 36, BLACK);
-                DrawText("F", (int)center.x - 5, (int)center.y - 9, 20, WHITE);
-            }
-            else
-            {
-                DrawCircleV(center, 3.0f, BLACK);
-                if (b.active)
-                    DrawLineEx(center, WorldToScreen(b.position + b.velocity * 0.15f), 2.0f, BLUE);
-            }
-
-            if (i == hoveredIndex || i == heldIndex)
-            {
-                DrawCircleLinesV(center, radiusPx + 3.0f, YELLOW);
-                DrawText(TextFormat("r = %.2f", b.AsSphere()->radius),
-                    (int)center.x - 25, (int)(center.y - radiusPx - 22), 16, BLACK);
-            }
+            DrawText(TextFormat("%.1fkg", b.mass), (int)center.x - 18, (int)center.y - 7, 14, BLACK);
         }
 
-        // Halfspace handles
-        for (int i = 0; i < (int)sim.bodies.size(); i++)
-            if (sim.bodies[i].IsHalfspace())
-                DrawHalfspaceHandle(sim.bodies[i], i == hoveredIndex || i == heldIndex);
-
-        // Launch point + RED initial velocity vector + size preview
-        Vector2 launchScreen = WorldToScreen(launchPosition);
-        DrawCircleLinesV(launchScreen, launchRadius * PX_PER_UNIT, Fade(BLACK, 0.4f));
-        DrawCircleV(launchScreen, 5.0f, BLACK);
-        DrawLineEx(launchScreen, WorldToScreen(launchPosition + VectorFromAngle(launchAngle, launchSpeed) * 0.2f), 4.0f, RED);
-
-        // Gravity arrow (top right)
+        // Force vectors (drawn last so they are on top). All start at the center of the sphere.
+        for (const PhysicsBody& b : sim.bodies)
         {
-            Vector2 center = { 1180.0f, 300.0f };
-            Vector2 g = sim.gravity * 4.0f;
-            Vector2 tip = { center.x + g.x, center.y - g.y };
-            DrawCircleLinesV(center, 45.0f, LIGHTGRAY);
-            DrawLineEx(center, tip, 3.0f, PURPLE);
-            DrawCircleV(tip, 5.0f, PURPLE);
-            DrawText("Gravity", 1148, 352, 18, PURPLE);
+            if (!b.IsSphere()) continue;
+            DrawVectorArrow(b.position, b.forceGravity  * FORCE_SCALE, PURPLE);   // gravity
+            DrawVectorArrow(b.position, b.forceNormal   * FORCE_SCALE, GREEN);    // normal force
+            DrawVectorArrow(b.position, b.forceFriction * FORCE_SCALE, ORANGE);   // friction
+            DrawVectorArrow(b.position, b.velocity * VELOCITY_SCALE, RED);        // velocity
         }
 
-        // HUD - values
-        int dynamicCount = 0;
-        for (const PhysicsBody& b : sim.bodies) if (b.IsSphere() && !b.isFixed) dynamicCount++;
+        EndScissorMode();
 
-        DrawRectangle(10, 8, 760, 196, Fade(RAYWHITE, 0.85f));
-        DrawText("GAME2005 Lab 5 - Collision Response (Separation)", 20, 12, 24, DARKGRAY);
-        DrawText(TextFormat("Collision response: %s   (T)", sim.collisionResponse ? "ON  - separate" : "OFF - overlap only (Lab 4)"),
-            20, 44, 20, sim.collisionResponse ? DARKGREEN : RED);
-        DrawText(TextFormat("Remove velocity into surface: %s   (V)", sim.removeApproachVelocity ? "ON" : "OFF"),
-            20, 68, 20, BLACK);
-        DrawText(TextFormat("launch: pos (%.1f, %.1f)  angle %.0f  speed %.1f  radius %.2f",
-            launchPosition.x, launchPosition.y, launchAngle, launchSpeed, launchRadius), 20, 92, 20, BLACK);
-        DrawText(TextFormat("gravity: %.2f u/s^2 at %.0f deg   (W/S, A/D, G reset)", gravityMagnitude, gravityAngle), 20, 116, 20, BLACK);
-        DrawText(TextFormat("time %.1f s  dt %.4f s  moving %d  contacts %d  still overlapping %d",
-            sim.time, sim.deltaTime, dynamicCount, sim.contactCount, sim.overlapCount), 20, 140, 20, BLACK);
-        DrawText("SPACE launch  B drop 6  F fix/unfix  Mouse drag  Wheel radius/angle", 20, 164, 18, DARKGRAY);
-        DrawText("Arrows/JLIK/QE launcher   C clear   R reset", 20, 184, 18, DARKGRAY);
+        // ================= DRAW NUMBERS =================
+        int ty = 385;
+        DrawText("Sphere   |N|     |Ff|    |a|    speed  slides if", x, ty, 16, DARKGRAY);
+        DrawText("          N        N     u/s^2   u/s   angle >", x, ty + 17, 14, GRAY);
+        row = 0;
+        for (const PhysicsBody& b : sim.bodies)
+        {
+            if (!b.IsSphere()) continue;
+            int y = ty + 38 + row * 22;
+            float criticalAngle = atanf(b.kFriction) * RAD2DEG;   // tan(angle) = mu
+            DrawCircle(x + 6, y + 8, 6.0f, b.color);
+            DrawText(b.name, x + 16, y, 16, BLACK);
+            DrawText(TextFormat("%6.1f  %6.1f  %6.2f  %6.2f    %4.1f",
+                Vector2Length(b.forceNormal), Vector2Length(b.forceFriction),
+                Vector2Length(b.acceleration), Vector2Length(b.velocity), criticalAngle), x + 70, y, 16, BLACK);
+            row++;
+        }
 
-        // HUD - legend
-        DrawText("RED = overlapping", 960, 14, 18, RED);
-        DrawText("Shaded side = solid halfspace", 960, 36, 18, DARKGRAY);
-        DrawText("F = fixed (static) sphere", 960, 58, 18, BLACK);
-        DrawText("Blue = velocity", 960, 80, 18, BLUE);
-        DrawText("Response: push apart", 960, 108, 18, DARKGRAY);
-        DrawText("along normal by depth", 960, 128, 18, DARKGRAY);
+        // Legend
+        int ly = 530;
+        DrawText("Vectors (from the sphere center):", x, ly, 18, BLACK);
+        DrawRectangle(x, ly + 28, 30, 6, GREEN);   DrawText("normal force N", x + 40, ly + 22, 18, BLACK);
+        DrawRectangle(x, ly + 52, 30, 6, ORANGE);  DrawText("friction  Ff = mu * |N|", x + 40, ly + 46, 18, BLACK);
+        DrawRectangle(x, ly + 76, 30, 6, PURPLE);  DrawText("gravity  Fg = m * g", x + 40, ly + 70, 18, BLACK);
+        DrawRectangle(x, ly + 100, 30, 6, RED);    DrawText("velocity", x + 40, ly + 94, 18, BLACK);
+
+        DrawText(TextFormat("time %.1f s   dt %.4f s %s", sim.time, sim.deltaTime, sim.paused ? "  PAUSED" : ""),
+            x, 660, 18, sim.paused ? RED : DARKGRAY);
+        DrawText("Sliders: drag with the mouse", x, 686, 16, GRAY);
 
         // Name - bottom left
         DrawText("Myroslav Pochynok", 20, SCREEN_H - 30, 20, DARKGRAY);
